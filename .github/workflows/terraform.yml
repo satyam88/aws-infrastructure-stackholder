@@ -1,0 +1,129 @@
+# Plan on PR (posted as a comment), apply on merge to main behind the protected
+# environment "apply". AWS access via GitHub OIDC (roles from _global/github-oidc).
+#
+# Repository settings required (no secrets in Git):
+#   variables: AWS_ACCOUNT_ID, EKS_PUBLIC_ACCESS_CIDRS (JSON list), CLUSTER_ADMIN_ARNS (JSON list)
+#   secrets:   MODULES_READ_TOKEN  (fine-grained PAT, contents:read on terraform-aws-modules)
+#   environment "apply": required reviewers, deployment branch = main
+name: terraform
+
+on:
+  pull_request:
+    paths: ["_global/**", "accounts/**", ".github/workflows/terraform.yml"]
+  push:
+    branches: [main]
+    paths: ["_global/**", "accounts/**"]
+  workflow_dispatch:
+    inputs:
+      stack:
+        description: "Stack dir to apply (e.g. accounts/personal/ap-south-1/eks-dev-aps1-01)"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+env:
+  AWS_REGION: ap-south-1
+  TF_IN_AUTOMATION: "true"
+  TF_VAR_endpoint_public_access_cidrs: ${{ vars.EKS_PUBLIC_ACCESS_CIDRS }}
+  TF_VAR_cluster_admin_arns: ${{ vars.CLUSTER_ADMIN_ARNS }}
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      stacks: ${{ steps.detect.outputs.stacks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: detect
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            stacks='["${{ inputs.stack }}"]'
+          else
+            base="${{ github.event.pull_request.base.sha || github.event.before }}"
+            [[ "$base" =~ ^0+$ || -z "$base" ]] && base="$(git rev-list --max-parents=0 HEAD)"
+            stacks=$(git diff --name-only "$base" HEAD \
+              | grep -E '^(_global|accounts)/' \
+              | xargs -r -n1 dirname | sort -u \
+              | while read -r d; do [[ -f "$d/backend.tf" ]] && echo "$d"; done \
+              | python3 -c 'import json,sys; print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))')
+          fi
+          echo "stacks=${stacks:-[]}" >> "$GITHUB_OUTPUT"
+          echo "Stacks: ${stacks:-[]}"
+
+  plan:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.stacks != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ${{ fromJSON(needs.changes.outputs.stacks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.14"
+          terraform_wrapper: false
+      - name: Private module access
+        run: git config --global url."https://x-access-token:${{ secrets.MODULES_READ_TOKEN }}@github.com/".insteadOf "https://github.com/"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/github-actions-terraform-plan
+          aws-region: ${{ env.AWS_REGION }}
+      - name: fmt
+        run: terraform fmt -check -recursive "${{ matrix.stack }}"
+      - name: plan
+        id: plan
+        run: |
+          set -o pipefail
+          scripts/tf.sh "${{ matrix.stack }}" init
+          scripts/tf.sh "${{ matrix.stack }}" plan -no-color -input=false -lock=true -out=tfplan 2>&1 | tee plan.txt
+      - name: Comment plan
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          STACK: ${{ matrix.stack }}
+          OUTCOME: ${{ steps.plan.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            let body = fs.existsSync('plan.txt') ? fs.readFileSync('plan.txt', 'utf8') : 'no plan output';
+            if (body.length > 60000) body = '...(truncated)...\n' + body.slice(-60000);
+            const marker = `<!-- tf-plan:${process.env.STACK} -->`;
+            const text = `${marker}\n### terraform plan: \`${process.env.STACK}\` (${process.env.OUTCOME})\n<details><summary>show</summary>\n\n\`\`\`\n${body}\n\`\`\`\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({ ...context.repo, issue_number: context.issue.number });
+            const old = comments.find(c => c.body.startsWith(marker));
+            if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body: text });
+            else await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body: text });
+
+  apply:
+    needs: changes
+    if: github.event_name != 'pull_request' && needs.changes.outputs.stacks != '[]'
+    runs-on: ubuntu-latest
+    environment: apply
+    concurrency: terraform-apply
+    strategy:
+      max-parallel: 1
+      matrix:
+        stack: ${{ fromJSON(needs.changes.outputs.stacks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.14"
+          terraform_wrapper: false
+      - name: Private module access
+        run: git config --global url."https://x-access-token:${{ secrets.MODULES_READ_TOKEN }}@github.com/".insteadOf "https://github.com/"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/github-actions-terraform-apply
+          aws-region: ${{ env.AWS_REGION }}
+      - name: apply
+        run: |
+          scripts/tf.sh "${{ matrix.stack }}" init
+          scripts/tf.sh "${{ matrix.stack }}" apply -auto-approve -no-color -input=false
